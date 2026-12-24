@@ -6,7 +6,6 @@ import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
-import { cors } from 'hono/cors';
 import { WebSocketServer } from 'ws';
 import * as pty from 'node-pty';
 import {
@@ -21,8 +20,50 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
+const config = await loadHubConfig();
+const port = config.workstationPort || 3028;
+
+// The workstation can read/write files, run the agent and open a shell, so it
+// must only answer its own UI. No CORS headers are sent (same-origin only), and
+// every request must name this server as its Host (blocks DNS rebinding) and,
+// when a browser sends an Origin, come from this server's own origin.
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+const ALLOWED_ORIGINS = new Set(
+  [...ALLOWED_HOSTS].map((h) => `http://${h}`),
+);
+
+function isAllowedHost(host) {
+  return typeof host === 'string' && ALLOWED_HOSTS.has(host.toLowerCase());
+}
+
+function isAllowedOrigin(origin) {
+  // Non-browser local clients (e.g. scripts/smoke.mjs) send no Origin header.
+  // Browsers always send one on cross-origin fetches and on WebSocket upgrades.
+  if (origin === undefined || origin === null || origin === '') return true;
+  return ALLOWED_ORIGINS.has(String(origin).toLowerCase());
+}
+
+function isAllowedFetchSite(site) {
+  // Sec-Fetch-Site is sent by modern browsers; reject cross-site/same-site
+  // requests (including no-cors GETs from <img>/<script> tags).
+  return !site || site === 'same-origin' || site === 'none';
+}
+
 const app = new Hono();
-app.use('/api/*', cors());
+app.use('*', async (c, next) => {
+  if (!isAllowedHost(c.req.header('host'))) {
+    return c.text('Forbidden host', 403);
+  }
+  if (c.req.path.startsWith('/api/')) {
+    if (
+      !isAllowedOrigin(c.req.header('origin')) ||
+      !isAllowedFetchSite(c.req.header('sec-fetch-site'))
+    ) {
+      return c.json({ error: 'forbidden origin' }, 403);
+    }
+  }
+  await next();
+});
 
 app.get('/api/hub-config', async (c) => {
   const config = await loadHubConfig();
@@ -38,18 +79,24 @@ app.get('/api/skills', async (c) => {
 
 app.post('/api/open-folder', async (c) => {
   const body = await c.req.json().catch(() => ({}));
-  const initial = body.initial || process.env.USERPROFILE || 'C:\\';
+  const initial = String(body.initial || process.env.USERPROFILE || 'C:\\');
+  // The initial path is passed through an environment variable, never spliced
+  // into the script text, so it cannot inject PowerShell code.
   const ps = `
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.FolderBrowserDialog
 $d.Description = 'Select project folder'
-$d.SelectedPath = '${initial.replace(/'/g, "''")}'
+$d.SelectedPath = $env:AW_INITIAL_FOLDER
 if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPath }
 `;
   const { stdout } = await execFileAsync(
     'powershell.exe',
     ['-NoProfile', '-STA', '-Command', ps],
-    { windowsHide: true, timeout: 120000 },
+    {
+      windowsHide: true,
+      timeout: 120000,
+      env: { ...process.env, AW_INITIAL_FOLDER: initial },
+    },
   );
   const folder = stdout.trim();
   if (!folder) return c.json({ ok: false, error: 'cancelled' }, 400);
@@ -57,8 +104,13 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPa
 });
 
 function resolveSafe(base, target) {
-  const resolved = path.resolve(base, target || '.');
-  if (!resolved.toLowerCase().startsWith(path.resolve(base).toLowerCase())) {
+  const baseResolved = path.resolve(base);
+  const resolved = path.resolve(baseResolved, target || '.');
+  // Use path.relative instead of a string prefix so "C:\\proj" does not also
+  // match "C:\\proj-other".
+  const rel = path.relative(baseResolved, resolved);
+  if (rel === '') return resolved;
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error('path outside workspace');
   }
   return resolved;
@@ -194,14 +246,23 @@ async function findHermes(config) {
   const candidates = [
     path.join(config.hermesHome, 'hermes.exe'),
     path.join(config.hermesHome, 'bin', 'hermes.exe'),
-    path.join(config.hermesHome, 'hermes.cmd'),
+    // .cmd shims are not listed: they can only be started through cmd.exe,
+    // which would re-parse the prompt as shell syntax.
   ];
   for (const cmd of candidates) {
     if (existsSync(cmd)) return cmd;
   }
   try {
-    await execFileAsync('where.exe', ['hermes'], { windowsHide: true });
-    return 'hermes';
+    // Use the resolved executable path so the prompt is never passed through
+    // a shell (where it could inject commands).
+    const { stdout } = await execFileAsync('where.exe', ['hermes'], {
+      windowsHide: true,
+    });
+    const found = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.toLowerCase().endsWith('.exe'));
+    return found || null;
   } catch {
     return null;
   }
@@ -225,14 +286,11 @@ app.post('/api/agent/run', async (c) => {
 
   if (hermes) {
     return new Promise((resolve) => {
-      const args =
-        hermes.endsWith('.exe') || hermes.endsWith('.cmd')
-          ? ['chat', fullPrompt]
-          : ['chat', fullPrompt];
+      const args = ['chat', fullPrompt];
       const child = spawn(hermes, args, {
         cwd: workDir,
         env: childEnv,
-        shell: hermes === 'hermes',
+        shell: false,
         windowsHide: true,
       });
       let stdout = '';
@@ -269,10 +327,16 @@ app.post('/api/agent/run', async (c) => {
 });
 
 async function runEchoFallback(c, fullPrompt, workDir, childEnv, startedAt) {
+  // The prompt goes through an environment variable so PowerShell never
+  // evaluates it ($(...) inside a double-quoted string would run code).
   const echo = await execFileAsync(
     'powershell.exe',
-    ['-NoProfile', '-Command', `Write-Output ${JSON.stringify(fullPrompt)}`],
-    { cwd: workDir, env: childEnv, windowsHide: true },
+    ['-NoProfile', '-Command', 'Write-Output $env:AW_PROMPT'],
+    {
+      cwd: workDir,
+      env: { ...childEnv, AW_PROMPT: fullPrompt },
+      windowsHide: true,
+    },
   );
   return c.json({
     ok: true,
@@ -289,9 +353,6 @@ app.get('/', async (c) => {
   return c.html(html);
 });
 
-const config = await loadHubConfig();
-const port = config.workstationPort || 3028;
-
 const server = serve(
   {
     fetch: app.fetch,
@@ -307,7 +368,18 @@ const wss = new WebSocketServer({ noServer: true });
 const terminals = new Map();
 
 server.on('upgrade', (request, socket, head) => {
-  const url = new URL(request.url || '/', `http://${request.headers.host}`);
+  // A WebSocket is not covered by CORS: any page could open one. Only accept
+  // upgrades addressed to this server and coming from its own UI.
+  if (
+    !isAllowedHost(request.headers.host) ||
+    !request.headers.origin ||
+    !isAllowedOrigin(request.headers.origin)
+  ) {
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const url = new URL(request.url || '/', 'http://127.0.0.1');
   if (url.pathname !== '/api/terminal') {
     socket.destroy();
     return;

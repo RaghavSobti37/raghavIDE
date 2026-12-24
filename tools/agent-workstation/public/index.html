@@ -227,6 +227,9 @@
     };
 
     const $ = (id) => document.getElementById(id);
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[ch]);
 
     async function api(path, opts = {}) {
       const res = await fetch(path, {
@@ -325,9 +328,9 @@
         $('mcpBadge').textContent = ok ? 'ok' : 'issue';
         const servers = mcp.servers || [];
         const list = Array.isArray(servers)
-          ? servers.map((s) => `<li>${typeof s === 'string' ? s : `${s.id}: ${s.status || '?'}`}</li>`).join('')
+          ? servers.map((s) => `<li>${esc(typeof s === 'string' ? s : `${s.id}: ${s.status || '?'}`)}</li>`).join('')
           : '';
-        $('mcpDetail').innerHTML = `<div class="muted">source: ${mcp.source || '?'}</div><ul class="mcp-list">${list}</ul>`;
+        $('mcpDetail').innerHTML = `<div class="muted">source: ${esc(mcp.source || '?')}</div><ul class="mcp-list">${list}</ul>`;
       } catch (err) {
         $('mcpBadge').className = 'badge bad';
         $('mcpBadge').textContent = 'error';
@@ -339,8 +342,8 @@
         $('routerBadge').className = `badge ${router.ok ? 'ok' : 'bad'}`;
         $('routerBadge').textContent = router.ok ? 'online' : 'offline';
         $('routerDetail').innerHTML = router.ok
-          ? `<div>${router.url}</div><div class="muted">model: ${router.model} · ${router.modelCount} models</div>`
-          : `<div class="muted">${router.error || 'unreachable'}</div>`;
+          ? `<div>${esc(router.url)}</div><div class="muted">model: ${esc(router.model)} · ${esc(router.modelCount)} models</div>`
+          : `<div class="muted">${esc(router.error || 'unreachable')}</div>`;
       } catch (err) {
         $('routerBadge').className = 'badge bad';
         $('routerBadge').textContent = 'error';
